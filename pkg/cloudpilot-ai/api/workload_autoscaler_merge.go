@@ -29,26 +29,66 @@ func applyStringMapValues(current map[string]string, values map[string]types.Str
 	return result
 }
 
-func matchingTargetReference(ctx context.Context, previous []TypedObjectReference, used []bool, target TargetRefModel) TypedObjectReference {
-	first := -1
+// Reserve exact UID matches before handling any additions or rotations.
+// Otherwise an earlier replacement can borrow the wrong namespace or
+// selector from a later reference with the same name.
+func matchTargetReferences(ctx context.Context, previous []TypedObjectReference, targets []TargetRefModel) ([]TypedObjectReference, error) {
+	used := make([]bool, len(previous))
+	result := make([]TypedObjectReference, len(targets))
+	for i, target := range targets {
+		if target.UID.ValueString() == "" {
+			continue
+		}
+		for j, item := range previous {
+			if !used[j] && item.UID == target.UID.ValueString() && targetReferenceMatches(item, target) {
+				result[i], used[j] = item, true
+				break
+			}
+		}
+	}
+	// UID changes must resolve before a less specific reference can consume
+	// the old object. Never copy a namespace from an arbitrary candidate.
+	for _, managed := range []bool{true, false} {
+		for i, target := range targets {
+			if result[i].UID != "" || (!target.UID.IsNull() && !target.UID.IsUnknown()) != managed {
+				continue
+			}
+			candidates := matchingTargetReferences(ctx, previous, used, target)
+			if len(candidates) == 0 {
+				continue
+			}
+			if managed && len(candidates) > 1 {
+				return nil, fmt.Errorf("target_refs[%d] matches multiple targets during a UID change. Specify the namespace, name or label selector", i)
+			}
+			j := candidates[0]
+			result[i], used[j] = previous[j], true
+		}
+	}
+	return result, nil
+}
+
+func matchingTargetReferences(ctx context.Context, previous []TypedObjectReference, used []bool, target TargetRefModel) []int {
+	var matches, selectors, unbound []int
 	selector, _ := labelSelectorModelToAPI(ctx, target.LabelSelector)
 	for i, item := range previous {
 		if used[i] || !targetReferenceMatches(item, target) {
 			continue
 		}
-		if first == -1 {
-			first = i
-		}
+		matches = append(matches, i)
 		if !target.LabelSelector.IsNull() && !target.LabelSelector.IsUnknown() && reflect.DeepEqual(item.LabelSelector, selector) {
-			first = i
-			break
+			selectors = append(selectors, i)
+		}
+		if item.UID == "" {
+			unbound = append(unbound, i)
 		}
 	}
-	if first < 0 {
-		return TypedObjectReference{}
+	if len(selectors) > 0 {
+		return selectors
 	}
-	used[first] = true
-	return previous[first]
+	if !target.UID.IsNull() && !target.UID.IsUnknown() && target.UID.ValueString() == "" && len(unbound) > 0 {
+		return unbound
+	}
+	return matches
 }
 
 func targetReferenceMatches(item TypedObjectReference, target TargetRefModel) bool {

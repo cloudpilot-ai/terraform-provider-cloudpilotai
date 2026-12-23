@@ -12,6 +12,7 @@ import (
 	awsauth "github.com/cloudpilot-ai/terraform-provider-cloudpilotai/pkg/cloudpilot-ai/utils/aws"
 	"github.com/cloudpilot-ai/terraform-provider-cloudpilotai/pkg/resources/common/gkeaccess"
 	"github.com/cloudpilot-ai/terraform-provider-cloudpilotai/third_party/cloudflare/customfield"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
@@ -78,10 +79,30 @@ func (w *WorkloadAutoscaler) ImportState(ctx context.Context, req resource.Impor
 	resp.Diagnostics.Append(resp.Private.SetKey(ctx, "is_import", []byte("true"))...)
 }
 
+func (w *WorkloadAutoscaler) install(ctx context.Context, kubeconfigPath string, data WorkloadAutoscalerModel, diags *diag.Diagnostics) {
+	err := helper.InstallWorkloadAutoscaler(ctx, w.client, kubeconfigPath, stringValueOrDefault(data.StorageClass, ""), boolValueOrDefault(data.EnableNodeAgent, true))
+	if err == nil {
+		return
+	}
+	if helper.IsWorkloadAutoscalerInstallNotReadyError(err) {
+		tflog.Warn(ctx, fmt.Sprintf("Waiting for Workload Autoscaler after Helm installation: %v", err))
+		diags.AddWarning("Workload Autoscaler is still becoming ready",
+			"Helm finished before Workload Autoscaler was ready. Terraform will continue with the provider readiness and configuration checks.")
+		return
+	}
+	diags.AddError("failed to install or upgrade Workload Autoscaler", err.Error())
+}
+
 func (w *WorkloadAutoscaler) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	var data WorkloadAutoscalerModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
 	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	policies, err := w.preparePolicies(ctx, &data)
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid Workload Autoscaler configuration", err.Error())
 		return
 	}
 
@@ -111,28 +132,10 @@ func (w *WorkloadAutoscaler) Create(ctx context.Context, req resource.CreateRequ
 	}
 
 	if needInstall {
-		// 1. Install Workload Autoscaler via shell script
 		tflog.Info(ctx, "installing CloudPilot AI Workload Autoscaler")
-		if err := helper.InstallWorkloadAutoscaler(ctx, w.client,
-			kubeconfigPath,
-			stringValueOrDefault(data.StorageClass, ""),
-			boolValueOrDefault(data.EnableNodeAgent, true),
-		); err != nil {
-			if helper.IsWorkloadAutoscalerInstallNotReadyError(err) {
-				tflog.Warn(ctx, fmt.Sprintf("Workload Autoscaler install script reported not ready after Helm install; continuing with provider readiness checks: %v", err))
-				resp.Diagnostics.AddWarning(
-					"Workload Autoscaler install is still becoming ready",
-					"The install script reported that the Workload Autoscaler was not ready immediately after Helm install. Terraform will continue and use provider-side readiness/configuration checks.",
-				)
-			} else {
-				resp.Diagnostics.AddError(
-					"failed to install Workload Autoscaler",
-					err.Error(),
-				)
-				return
-			}
-		} else {
-			tflog.Info(ctx, "installed Workload Autoscaler successfully")
+		w.install(ctx, kubeconfigPath, data, &resp.Diagnostics)
+		if resp.Diagnostics.HasError() {
+			return
 		}
 	}
 
@@ -159,8 +162,18 @@ func (w *WorkloadAutoscaler) Create(ctx context.Context, req resource.CreateRequ
 		tflog.Warn(ctx, fmt.Sprintf("timed out waiting for WA ready status (non-fatal): %v", err))
 	}
 
+	// Installation can take several minutes. Refresh inherited fields
+	// before applying the policies so intervening edits are preserved.
+	if needInstall && len(policies) > 0 {
+		policies, err = w.preparePolicies(ctx, &data)
+		if err != nil {
+			resp.Diagnostics.AddError("Failed to refresh autoscaling policies", err.Error())
+			return
+		}
+	}
+
 	// 4. Sync policies (no previous state on Create, so pass nil — nothing to delete)
-	if err := w.syncPolicies(ctx, &data, clusterID, nil, nil); err != nil {
+	if err := w.syncPolicies(ctx, &data, clusterID, policies, nil, nil); err != nil {
 		resp.Diagnostics.AddError(
 			"failed to sync policies",
 			err.Error(),
@@ -187,6 +200,12 @@ func (w *WorkloadAutoscaler) Update(ctx context.Context, req resource.UpdateRequ
 	var state WorkloadAutoscalerModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	policies, err := w.preparePolicies(ctx, &data)
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid Workload Autoscaler configuration", err.Error())
 		return
 	}
 
@@ -225,26 +244,9 @@ func (w *WorkloadAutoscaler) Update(ctx context.Context, req resource.UpdateRequ
 			return
 		}
 		tflog.Info(ctx, "upgrading CloudPilot AI Workload Autoscaler")
-		if err := helper.InstallWorkloadAutoscaler(ctx, w.client,
-			kubeconfigPath,
-			stringValueOrDefault(data.StorageClass, ""),
-			boolValueOrDefault(data.EnableNodeAgent, true),
-		); err != nil {
-			if helper.IsWorkloadAutoscalerInstallNotReadyError(err) {
-				tflog.Warn(ctx, fmt.Sprintf("Workload Autoscaler upgrade script reported not ready after Helm install; continuing with provider readiness checks: %v", err))
-				resp.Diagnostics.AddWarning(
-					"Workload Autoscaler upgrade is still becoming ready",
-					"The upgrade script reported that the Workload Autoscaler was not ready immediately after Helm upgrade. Terraform will continue and use provider-side readiness/configuration checks.",
-				)
-			} else {
-				resp.Diagnostics.AddError(
-					"failed to upgrade Workload Autoscaler",
-					err.Error(),
-				)
-				return
-			}
-		} else {
-			tflog.Info(ctx, "upgraded Workload Autoscaler successfully")
+		w.install(ctx, kubeconfigPath, data, &resp.Diagnostics)
+		if resp.Diagnostics.HasError() {
+			return
 		}
 	} else {
 		tflog.Info(ctx, "Workload Autoscaler install settings unchanged and component already installed, skipping upgrade")
@@ -255,8 +257,18 @@ func (w *WorkloadAutoscaler) Update(ctx context.Context, req resource.UpdateRequ
 		return
 	}
 
+	// Installation can take several minutes. Refresh inherited fields
+	// before applying the policies so intervening edits are preserved.
+	if needReinstall && len(policies) > 0 {
+		policies, err = w.preparePolicies(ctx, &data)
+		if err != nil {
+			resp.Diagnostics.AddError("Failed to refresh autoscaling policies", err.Error())
+			return
+		}
+	}
+
 	// Sync policies, passing previous state names so only removed policies are deleted
-	if err := w.syncPolicies(ctx, &data, clusterID, previousRPNames, previousAPNames); err != nil {
+	if err := w.syncPolicies(ctx, &data, clusterID, policies, previousRPNames, previousAPNames); err != nil {
 		resp.Diagnostics.AddError(
 			"failed to sync policies",
 			err.Error(),
@@ -590,7 +602,7 @@ func executionAuthConfigFromModel(ctx context.Context, data WorkloadAutoscalerMo
 	return cfg, nil
 }
 
-func (w *WorkloadAutoscaler) syncPolicies(ctx context.Context, data *WorkloadAutoscalerModel, clusterID string,
+func (w *WorkloadAutoscaler) syncPolicies(ctx context.Context, data *WorkloadAutoscalerModel, clusterID string, policies helper.PreparedAutoscalingPolicies,
 	previousRPNames, previousAPNames map[string]struct{},
 ) error {
 	// Phase 1: Apply all desired RPs (APs may reference them)
@@ -602,7 +614,7 @@ func (w *WorkloadAutoscaler) syncPolicies(ctx context.Context, data *WorkloadAut
 
 	// Phase 2: Apply APs, then delete stale APs (only those previously tracked in state)
 	tflog.Info(ctx, "applying autoscaling policies")
-	apDesired, err := helper.ApplyAutoscalingPolicies(ctx, w.client, clusterID, data.AutoscalingPolicies)
+	apDesired, err := policies.Apply(ctx, w.client, clusterID)
 	if err != nil {
 		return fmt.Errorf("failed to apply autoscaling policies: %w", err)
 	}
@@ -667,4 +679,76 @@ func shouldSkipBackendInstallCheckForStateBackfill(data, state WorkloadAutoscale
 		data.Kubeconfig.ValueString() != "" &&
 		!managedBoolChanged(data.EnableNodeAgent, state.EnableNodeAgent) &&
 		!managedStringChanged(data.StorageClass, state.StorageClass)
+}
+
+// Validate the effective policy, including any fields inherited from GET,
+// before enabling WA or writing an earlier policy in the same batch.
+func (w *WorkloadAutoscaler) preparePolicies(ctx context.Context, data *WorkloadAutoscalerModel) (helper.PreparedAutoscalingPolicies, error) {
+	clusterID := data.ClusterID.ValueString()
+	policies, err := helper.PrepareAutoscalingPolicies(ctx, w.client, clusterID, data.AutoscalingPolicies)
+	if err != nil {
+		return nil, err
+	}
+	enableFilters, err := usesHPAFilters(ctx, data.EnableProactive)
+	if err != nil {
+		return nil, err
+	}
+	disableFilters, err := usesHPAFilters(ctx, data.DisableProactive)
+	if err != nil {
+		return nil, err
+	}
+	needsFilters := enableFilters || disableFilters
+	needsSettings := isManagedInt64(data.MaxRecommendationConcurrency) || isManagedInt64(data.RecommendationFailureGraceHours)
+	needsPolicyAPI, needsController := false, false
+	for _, ap := range policies {
+		if ap.Spec.RecommendationSchedule != nil && len(ap.Spec.RecommendationSchedule.Rules) > 0 {
+			needsPolicyAPI = true
+			needsController = needsController || !ap.DisablingUnchangedSchedule
+		}
+		for _, ref := range ap.Spec.TargetRefs {
+			if ref.UID != "" {
+				needsPolicyAPI = true
+				needsController = needsController || ap.Enable
+			}
+		}
+	}
+	if !needsPolicyAPI && !needsSettings && !needsFilters {
+		return policies, nil
+	}
+	config, err := w.client.GetWAConfiguration(clusterID)
+	if err != nil {
+		return nil, fmt.Errorf("check Workload Autoscaler API support: %w", err)
+	}
+	// Older servers ignore unknown fields. Losing a UID or HPA filter
+	// could silently broaden the workloads affected by a write.
+	if config == nil || needsPolicyAPI && config.SupportsScheduledVPA == nil ||
+		needsFilters && config.SupportsHPA == nil || needsSettings && config.MaxRecommendationConcurrency == nil {
+		return nil, fmt.Errorf("the server does not report support for the requested Workload Autoscaler fields. Upgrade the API before applying this configuration")
+	}
+	// Scheduled VPA is the first reported capability confirming a controller
+	// and both VPA schemas new enough for UID matching. Allow disabling or
+	// removing bindings while a cluster is being upgraded.
+	if needsController && (config.SupportsScheduledVPA == nil || !*config.SupportsScheduledVPA) {
+		return nil, fmt.Errorf("target UIDs and recommendation schedules require a cluster reporting supports_scheduled_vpa. Upgrade the CRDs, Agent and Workload Autoscaler first")
+	}
+	return policies, nil
+}
+
+func usesHPAFilters[T interface {
+	ToRequest() api.WAProactiveUpdateRequest
+}](ctx context.Context, filters customfield.NestedObjectList[T]) (bool, error) {
+	if filters.IsNullOrUnknown() {
+		return false, nil
+	}
+	items, diags := filters.AsStructSliceT(ctx)
+	if diags.HasError() {
+		return false, fmt.Errorf("decode proactive update filters: %v", diags)
+	}
+	for _, item := range items {
+		filter := item.ToRequest().ListFilter
+		if len(filter.CPUHPAStates) > 0 || len(filter.MemoryHPAStates) > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
 }

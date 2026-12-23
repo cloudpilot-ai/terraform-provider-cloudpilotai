@@ -22,9 +22,11 @@ type EnableProactiveModel struct {
 	RuntimeLanguages          *[]types.String `tfsdk:"runtime_languages"`
 	Optimized                 types.Bool      `tfsdk:"optimized"`
 	StartupBoostEnabled       types.Bool      `tfsdk:"startup_boost_enabled"`
+	CPUHPAStates              *[]types.String `tfsdk:"cpu_hpa_states"`
+	MemoryHPAStates           *[]types.String `tfsdk:"memory_hpa_states"`
 }
 
-func (m *EnableProactiveModel) ToRequest() WAProactiveUpdateRequest {
+func (m EnableProactiveModel) ToRequest() WAProactiveUpdateRequest {
 	req := WAProactiveUpdateRequest{
 		DisableProactiveUpdate: false,
 	}
@@ -32,32 +34,17 @@ func (m *EnableProactiveModel) ToRequest() WAProactiveUpdateRequest {
 		m.AutoscalingPolicyNames, m.WorkloadState, m.OptimizationStates,
 		m.DisableProactiveUpdate, m.RecommendationPolicyNames, m.RuntimeLanguages, m.Optimized)
 	populateStartupBoostFilter(&req.ListFilter, m.StartupBoostEnabled)
+	req.ListFilter.CPUHPAStates = stringSliceValues(m.CPUHPAStates)
+	req.ListFilter.MemoryHPAStates = stringSliceValues(m.MemoryHPAStates)
 	return req
 }
 
 // DisableProactiveModel is the Terraform model for disabling proactive update on filtered workloads.
-type DisableProactiveModel struct {
-	WorkloadName              types.String    `tfsdk:"workload_name"`
-	Namespaces                *[]types.String `tfsdk:"namespaces"`
-	WorkloadKinds             *[]types.String `tfsdk:"workload_kinds"`
-	AutoscalingPolicyNames    *[]types.String `tfsdk:"autoscaling_policy_names"`
-	WorkloadState             types.String    `tfsdk:"workload_state"`
-	OptimizationStates        *[]types.String `tfsdk:"optimization_states"`
-	DisableProactiveUpdate    types.Bool      `tfsdk:"disable_proactive_update"`
-	RecommendationPolicyNames *[]types.String `tfsdk:"recommendation_policy_names"`
-	RuntimeLanguages          *[]types.String `tfsdk:"runtime_languages"`
-	Optimized                 types.Bool      `tfsdk:"optimized"`
-	StartupBoostEnabled       types.Bool      `tfsdk:"startup_boost_enabled"`
-}
+type DisableProactiveModel EnableProactiveModel
 
-func (m *DisableProactiveModel) ToRequest() WAProactiveUpdateRequest {
-	req := WAProactiveUpdateRequest{
-		DisableProactiveUpdate: true,
-	}
-	populateListFilter(&req.ListFilter, m.WorkloadName, m.Namespaces, m.WorkloadKinds,
-		m.AutoscalingPolicyNames, m.WorkloadState, m.OptimizationStates,
-		m.DisableProactiveUpdate, m.RecommendationPolicyNames, m.RuntimeLanguages, m.Optimized)
-	populateStartupBoostFilter(&req.ListFilter, m.StartupBoostEnabled)
+func (m DisableProactiveModel) ToRequest() WAProactiveUpdateRequest {
+	req := EnableProactiveModel(m).ToRequest()
+	req.DisableProactiveUpdate = true
 	return req
 }
 
@@ -121,6 +108,7 @@ func populateListFilter(f *WAWorkloadListFilter,
 
 // TargetRefModel is the Terraform model for a target workload reference.
 type TargetRefModel struct {
+	UID           types.String                                 `tfsdk:"uid"`
 	APIVersion    types.String                                 `tfsdk:"api_version"`
 	Kind          types.String                                 `tfsdk:"kind"`
 	Name          types.String                                 `tfsdk:"name"`
@@ -170,9 +158,10 @@ type AutoscalingPolicyModel struct {
 	DriftThresholdMemory types.String    `tfsdk:"drift_threshold_memory"`
 	OnPolicyRemoval      types.String    `tfsdk:"on_policy_removal"`
 
-	TargetRefs      customfield.NestedObjectList[TargetRefModel]      `tfsdk:"target_refs"`
-	UpdateSchedules customfield.NestedObjectList[UpdateScheduleModel] `tfsdk:"update_schedules"`
-	LimitPolicies   customfield.NestedObjectList[LimitPolicyModel]    `tfsdk:"limit_policies"`
+	TargetRefs              customfield.NestedObjectList[TargetRefModel]              `tfsdk:"target_refs"`
+	RecommendationSchedules customfield.NestedObjectList[RecommendationScheduleModel] `tfsdk:"recommendation_schedules"`
+	UpdateSchedules         customfield.NestedObjectList[UpdateScheduleModel]         `tfsdk:"update_schedules"`
+	LimitPolicies           customfield.NestedObjectList[LimitPolicyModel]            `tfsdk:"limit_policies"`
 
 	StartupBoostEnabled                  types.Bool      `tfsdk:"startup_boost_enabled"`
 	StartupBoostRecommendationPolicyName types.String    `tfsdk:"startup_boost_recommendation_policy_name"`
@@ -191,6 +180,12 @@ func (m *AutoscalingPolicyModel) ToResource(ctx context.Context) (*AutoscalingPo
 }
 
 func (m *AutoscalingPolicyModel) ToResourceFromBase(ctx context.Context, base *AutoscalingPolicyResource) (*AutoscalingPolicyResource, error) {
+	// Require an explicit migration for multiplier-only configurations,
+	// including values that were unknown when Terraform validated the plan.
+	if m.StartupBoostEnabled.ValueBool() && m.StartupBoostRecommendationPolicyName.IsNull() &&
+		(m.StartupBoostMultiplierCPU.ValueString() != "" || m.StartupBoostMultiplierMemory.ValueString() != "") {
+		return nil, fmt.Errorf("replace deprecated startup multipliers with startup_boost_recommendation_policy_name or disable Startup Boost")
+	}
 	if m.StartupBoostUpdateResources != nil && len(*m.StartupBoostUpdateResources) == 0 {
 		return nil, fmt.Errorf("startup_boost_update_resources must contain at least one resource")
 	}
@@ -237,6 +232,7 @@ func (m *AutoscalingPolicyModel) ToResourceFromBase(ctx context.Context, base *A
 
 	for _, apply := range []func() error{
 		func() error { return m.applyTargetRefs(ctx, ap) },
+		func() error { return m.applyRecommendationSchedules(ctx, ap) },
 		func() error { return m.applyUpdateSchedules(ctx, ap) },
 		func() error { return m.applyLimitPolicies(ctx, ap) },
 		func() error { return m.applyInPlaceFallback(ctx, ap) },
@@ -246,7 +242,9 @@ func (m *AutoscalingPolicyModel) ToResourceFromBase(ctx context.Context, base *A
 		}
 	}
 	m.applyStartupBoost(ap)
-
+	if err := ap.Spec.validateRecommendationPolicies(); err != nil {
+		return nil, err
+	}
 	return ap, nil
 }
 
@@ -258,11 +256,14 @@ func (m *AutoscalingPolicyModel) applyTargetRefs(ctx context.Context, ap *Autosc
 	if diags.HasError() {
 		return fmt.Errorf("failed to parse target_refs: %v", diags)
 	}
-	previous := ap.Spec.TargetRefs
-	used := make([]bool, len(previous))
-	ap.Spec.TargetRefs = nil
-	for _, model := range targetRefs {
-		target := matchingTargetReference(ctx, previous, used, model)
+	matched, err := matchTargetReferences(ctx, ap.Spec.TargetRefs, targetRefs)
+	if err != nil {
+		return err
+	}
+	ap.Spec.TargetRefs = matched
+	for i, model := range targetRefs {
+		target := &ap.Spec.TargetRefs[i]
+		applyStringValue(&target.UID, model.UID)
 		applyStringValue(&target.APIVersion, model.APIVersion)
 		applyStringValue(&target.Kind, model.Kind)
 		applyStringValue(&target.Name, model.Name)
@@ -272,7 +273,6 @@ func (m *AutoscalingPolicyModel) applyTargetRefs(ctx context.Context, ap *Autosc
 			return err
 		}
 		target.LabelSelector = selector
-		ap.Spec.TargetRefs = append(ap.Spec.TargetRefs, target)
 	}
 	return nil
 }
@@ -414,6 +414,7 @@ func AutoscalingPolicyModelFromResource(ctx context.Context, ap *AutoscalingPoli
 	targetRefModels := make([]TargetRefModel, 0, len(ap.Spec.TargetRefs))
 	for _, tr := range ap.Spec.TargetRefs {
 		targetRefModels = append(targetRefModels, TargetRefModel{
+			UID:           stringOrNull(tr.UID),
 			APIVersion:    types.StringValue(tr.APIVersion),
 			Kind:          types.StringValue(tr.Kind),
 			Name:          stringOrNull(tr.Name),
@@ -445,6 +446,7 @@ func AutoscalingPolicyModelFromResource(ctx context.Context, ap *AutoscalingPoli
 
 	populateLimitPolicyModels(ctx, &m, ap.Spec.LimitPolicies)
 
+	m.RecommendationSchedules = recommendationScheduleModels(ctx, ap.Spec.RecommendationSchedule)
 	populateStartupBoostModel(&m, ap.Spec.ResourceStartupBoost)
 	populateInPlaceFallbackModel(ctx, &m, ap.Spec.InPlaceFallback)
 

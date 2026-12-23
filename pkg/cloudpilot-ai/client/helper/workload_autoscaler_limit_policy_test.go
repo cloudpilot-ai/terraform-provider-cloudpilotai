@@ -80,7 +80,10 @@ func TestApplyAutoscalingPoliciesPostsOnlySelectedLimitAction(t *testing.T) {
 				Name: types.StringValue("app"), RecommendationPolicyName: types.StringValue("steady"),
 				LimitPolicies: customfield.NewObjectListMust(ctx, []api.LimitPolicyModel{test.policy}),
 			}})
-			_, err := ApplyAutoscalingPolicies(ctx, client, "cluster", models)
+			prepared, err := PrepareAutoscalingPolicies(ctx, client, "cluster", models)
+			if err == nil {
+				_, err = prepared.Apply(ctx, client, "cluster")
+			}
 			if (err != nil) != test.wantError {
 				t.Fatalf("ApplyAutoscalingPolicies() error = %v, wantError = %v", err, test.wantError)
 			}

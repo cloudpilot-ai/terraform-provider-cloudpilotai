@@ -42,7 +42,11 @@ func TestApplyPoliciesPreservesNewServerFieldsThroughHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 	ap := customfield.NewObjectListMust(ctx, []api.AutoscalingPolicyModel{{Name: types.StringValue("app"), RecommendationPolicyName: types.StringValue("steady"), StartupBoostEnabled: types.BoolValue(true)}})
-	if _, err := ApplyAutoscalingPolicies(ctx, client, "test", ap); err != nil {
+	prepared, err := PrepareAutoscalingPolicies(ctx, client, "test", ap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = prepared.Apply(ctx, client, "test"); err != nil {
 		t.Fatal(err)
 	}
 	for path, payload := range posted {

@@ -7,7 +7,7 @@ description: |-
 
 # cloudpilotai_workload_autoscaler (Data Source)
 
-Retrieves read-only information about the Workload Autoscaler configuration on a cluster registered with CloudPilot AI. Use this data source to check whether the autoscaler is enabled and installed without making any changes.
+Retrieves read-only information about the Workload Autoscaler configuration on a cluster registered with CloudPilot AI. Check installation, recommendation settings and the capabilities reported by the Agent. An absent capability is null. An explicit false means the installed components do not report support.
 
 ## Example Usage
 
@@ -36,3 +36,7 @@ output "wa_installed" {
 
 - `enabled` (Boolean) Whether the Workload Autoscaler is enabled on this cluster.
 - `installed` (Boolean) Whether the Workload Autoscaler is installed on this cluster.
+- `max_recommendation_concurrency` (Number) Maximum concurrent recommendations reported by the server.
+- `recommendation_failure_grace_hours` (Number) Configured retention after a required query fails, in hours. Null means unset. Zero disables retention.
+- `supports_hpa` (Boolean) Whether the installed controller and CRDs support HPA optimization. Null when the server does not report this capability.
+- `supports_scheduled_vpa` (Boolean) Whether the installed controller and CRDs support scheduled recommendations. Null when the server does not report this capability.
