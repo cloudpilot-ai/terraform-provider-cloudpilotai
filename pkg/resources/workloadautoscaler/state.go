@@ -152,6 +152,7 @@ func preserveAutoscalingPolicyStateRepresentation(ctx context.Context, remote, s
 	remote.DriftThresholdMemory = preserveExplicitEmptyString(state.DriftThresholdMemory, remote.DriftThresholdMemory)
 	remote.OnPolicyRemoval = preserveManagedString(state.OnPolicyRemoval, remote.OnPolicyRemoval)
 	remote.TargetRefs = preserveTargetRefsStateRepresentation(ctx, state.TargetRefs, remote.TargetRefs)
+	remote.RecommendationSchedules = preserveRecommendationSchedules(ctx, state.RecommendationSchedules, remote.RecommendationSchedules)
 	remote.UpdateSchedules = preserveUpdateSchedulesStateRepresentation(ctx, state.UpdateSchedules, remote.UpdateSchedules)
 	remote.LimitPolicies = preserveLimitPoliciesStateRepresentation(ctx, state.LimitPolicies, remote.LimitPolicies)
 	remote.StartupBoostRecommendationPolicyName = preserveExplicitEmptyString(state.StartupBoostRecommendationPolicyName, remote.StartupBoostRecommendationPolicyName)
@@ -159,8 +160,10 @@ func preserveAutoscalingPolicyStateRepresentation(ctx context.Context, remote, s
 	remote.StartupBoostEnabled = preserveOptionalFalse(state.StartupBoostEnabled, remote.StartupBoostEnabled)
 	remote.StartupBoostMinBoostDuration = preserveManagedDuration(state.StartupBoostMinBoostDuration, remote.StartupBoostMinBoostDuration)
 	remote.StartupBoostMinReadyDuration = preserveManagedDuration(state.StartupBoostMinReadyDuration, remote.StartupBoostMinReadyDuration)
-	remote.StartupBoostMultiplierCPU = preserveExplicitEmptyString(state.StartupBoostMultiplierCPU, remote.StartupBoostMultiplierCPU)
-	remote.StartupBoostMultiplierMemory = preserveExplicitEmptyString(state.StartupBoostMultiplierMemory, remote.StartupBoostMultiplierMemory)
+	// Deprecated inputs are state-only. Echo the configured values until
+	// removed so an ignored multiplier never causes a perpetual plan.
+	remote.StartupBoostMultiplierCPU = state.StartupBoostMultiplierCPU
+	remote.StartupBoostMultiplierMemory = state.StartupBoostMultiplierMemory
 	remote.InPlaceFallbackDefaultPolicy = preserveManagedString(state.InPlaceFallbackDefaultPolicy, remote.InPlaceFallbackDefaultPolicy)
 	remote.InPlaceFallbackReasonPolicies = preserveManagedStringMap(ctx, state.InPlaceFallbackReasonPolicies, remote.InPlaceFallbackReasonPolicies)
 	return remote
@@ -191,6 +194,12 @@ func mergeWAConfigurationFromAPI(data *WorkloadAutoscalerModel, conf *api.WAConf
 		} else {
 			data.EnableNewWorkloadsProactiveUpdate = types.BoolNull()
 		}
+	}
+	if importAll || !data.MaxRecommendationConcurrency.IsNull() {
+		data.MaxRecommendationConcurrency = intValue(conf.MaxRecommendationConcurrency)
+	}
+	if importAll || !data.RecommendationFailureGraceHours.IsNull() {
+		data.RecommendationFailureGraceHours = intValue(conf.RecommendationFailureGraceHours)
 	}
 	if importAll || !data.LimiterQuotaPerWindow.IsNull() {
 		if conf.LimiterQuotaPerWindow != nil {
@@ -236,12 +245,19 @@ func mergeWAConfigurationFromAPI(data *WorkloadAutoscalerModel, conf *api.WAConf
 	}
 }
 
+func intValue(value *int) types.Int64 {
+	if value == nil {
+		return types.Int64Null()
+	}
+	return types.Int64Value(int64(*value))
+}
+
 func isManagedBool(value types.Bool) bool {
 	return !value.IsNull()
 }
 
 func isManagedInt64(value types.Int64) bool {
-	return !value.IsNull()
+	return !value.IsNull() && !value.IsUnknown()
 }
 
 func isManagedString(value types.String) bool {
@@ -404,19 +420,38 @@ func preserveTargetRefsStateRepresentation(
 		return remoteVal
 	}
 
-	result := make([]api.TargetRefModel, 0, len(remoteItems))
+	// A target with no managed UID can match any binding. Reserve explicit
+	// bindings (including an explicit clear) first, then restore state order.
+	matches := make([]int, len(stateItems))
 	used := make([]bool, len(remoteItems))
-	for _, stateItem := range stateItems {
-		index := matchingTargetRefStateIndex(ctx, stateItem, remoteItems, used)
+	for _, managed := range []bool{true, false} {
+		for i, item := range stateItems {
+			if (!item.UID.IsNull() && !item.UID.IsUnknown()) != managed {
+				continue
+			}
+			matches[i] = matchingTargetRefStateIndex(ctx, item, remoteItems, used)
+			if matches[i] >= 0 {
+				used[matches[i]] = true
+			} else if managed {
+				// Show the real bindings on drift. An unmanaged target could
+				// otherwise hide the UID that changed.
+				return remoteVal
+			}
+		}
+	}
+
+	result := make([]api.TargetRefModel, 0, len(remoteItems))
+	for i, stateItem := range stateItems {
+		index := matches[i]
 		if index < 0 {
 			continue
 		}
 		remoteItem := remoteItems[index]
+		remoteItem.UID = preserveExplicitEmptyString(stateItem.UID, remoteItem.UID)
 		remoteItem.Name = preserveExplicitEmptyString(stateItem.Name, remoteItem.Name)
 		remoteItem.Namespace = preserveExplicitEmptyString(stateItem.Namespace, remoteItem.Namespace)
 		remoteItem.LabelSelector = preserveLabelSelectorStateRepresentation(ctx, stateItem.LabelSelector, remoteItem.LabelSelector)
 		result = append(result, remoteItem)
-		used[index] = true
 	}
 	for i, item := range remoteItems {
 		if !used[i] {
@@ -431,6 +466,9 @@ func matchingTargetRefStateIndex(ctx context.Context, state api.TargetRefModel, 
 	selector, selectorOK := labelSelectorSemanticValue(ctx, state.LabelSelector)
 	for i, item := range remote {
 		if used[i] || state.APIVersion.ValueString() != item.APIVersion.ValueString() || state.Kind.ValueString() != item.Kind.ValueString() {
+			continue
+		}
+		if !state.UID.IsNull() && !state.UID.IsUnknown() && state.UID.ValueString() != item.UID.ValueString() {
 			continue
 		}
 		if !state.Name.IsNull() && !state.Name.IsUnknown() && state.Name.ValueString() != item.Name.ValueString() {
@@ -661,4 +699,31 @@ func preserveManagedObjectList[T any](ctx context.Context, stateVal, remoteVal c
 		}
 	}
 	return remoteVal
+}
+
+func preserveRecommendationSchedules(ctx context.Context,
+	state, remote customfield.NestedObjectList[api.RecommendationScheduleModel],
+) customfield.NestedObjectList[api.RecommendationScheduleModel] {
+	if state.IsNullOrUnknown() || remote.IsNullOrUnknown() {
+		return preserveManagedObjectList(ctx, state, remote)
+	}
+	before, oldDiags := state.AsStructSliceT(ctx)
+	after, newDiags := remote.AsStructSliceT(ctx)
+	if oldDiags.HasError() || newDiags.HasError() {
+		return remote
+	}
+	byName := make(map[string]api.RecommendationScheduleModel, len(before))
+	for _, rule := range before {
+		byName[rule.Name.ValueString()] = rule
+	}
+	// Later rules win. Preserve the server's order so an external reorder
+	// remains visible in the next plan.
+	for i, rule := range after {
+		if prior, ok := byName[rule.Name.ValueString()]; ok {
+			after[i].Duration = preserveManagedDuration(prior.Duration, rule.Duration)
+			after[i].RecommendationPolicyName = preserveExplicitEmptyString(prior.RecommendationPolicyName, rule.RecommendationPolicyName)
+			after[i].UseRelativeHistoryData = preserveManagedBool(prior.UseRelativeHistoryData, rule.UseRelativeHistoryData)
+		}
+	}
+	return customfield.NewObjectListMust(ctx, after)
 }

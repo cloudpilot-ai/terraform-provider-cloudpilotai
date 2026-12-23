@@ -91,3 +91,72 @@ func TestFallbackReasonUpdatesKeepNullDefaultAndClearExplicitEmptyMap(t *testing
 		t.Fatalf("fallback = %#v", got.Spec.InPlaceFallback)
 	}
 }
+
+func TestAddingTargetUIDPreservesUnmanagedSelectorAndNamespace(t *testing.T) {
+	ctx := t.Context()
+	base := &AutoscalingPolicyResource{Spec: AutoscalingPolicySpec{TargetRefs: []TypedObjectReference{{
+		APIVersion: "apps/v1", Kind: "Deployment", Name: "app", Namespace: "demo",
+		LabelSelector: &LabelSelector{MatchLabels: map[string]string{"tier": "backend"}},
+	}}}}
+	ref := TargetRefModel{APIVersion: types.StringValue("apps/v1"), Kind: types.StringValue("Deployment"), Name: types.StringValue("app")}
+	for _, uid := range []string{"one", "two", ""} {
+		ref.UID = types.StringValue(uid)
+		model := AutoscalingPolicyModel{TargetRefs: customfield.NewObjectListMust(ctx, []TargetRefModel{ref})}
+		next, err := model.ToResourceFromBase(ctx, base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := next.Spec.TargetRefs[0]
+		if target.UID != uid || target.Namespace != "demo" || target.LabelSelector == nil || target.LabelSelector.MatchLabels["tier"] != "backend" {
+			t.Fatalf("changing UID to %q lost target constraints: %+v", uid, target)
+		}
+		base = next
+	}
+}
+
+func TestRotateAndReorderTargetUIDs(t *testing.T) {
+	ctx := t.Context()
+	base := AutoscalingPolicyResource{Spec: AutoscalingPolicySpec{TargetRefs: []TypedObjectReference{
+		{APIVersion: "apps/v1", Kind: "Deployment", Name: "app", Namespace: "blue", UID: "a"},
+		{APIVersion: "apps/v1", Kind: "Deployment", Name: "app", Namespace: "green", UID: "b"},
+	}}}
+	target := func(uid string) TargetRefModel {
+		return TargetRefModel{APIVersion: types.StringValue("apps/v1"), Kind: types.StringValue("Deployment"), Name: types.StringValue("app"), UID: types.StringValue(uid)}
+	}
+	model := AutoscalingPolicyModel{TargetRefs: customfield.NewObjectListMust(ctx, []TargetRefModel{target("c"), target("a")})}
+	next, err := model.ToResourceFromBase(ctx, &base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := next.Spec.TargetRefs
+	if len(got) != 2 || got[0].Namespace != "green" || got[0].UID != "c" || got[1].Namespace != "blue" || got[1].UID != "a" {
+		t.Fatalf("crossed bindings: %#v", got)
+	}
+}
+
+func TestTargetUIDRotationRequiresAnUnambiguousBinding(t *testing.T) {
+	ctx := t.Context()
+	base := &AutoscalingPolicyResource{Spec: AutoscalingPolicySpec{TargetRefs: []TypedObjectReference{
+		{APIVersion: "apps/v1", Kind: "Deployment", Name: "app", Namespace: "blue", UID: "changed"},
+		{APIVersion: "apps/v1", Kind: "Deployment", Name: "app", Namespace: "green", UID: "other"},
+	}}}
+	open := TargetRefModel{APIVersion: types.StringValue("apps/v1"), Kind: types.StringValue("Deployment"), Name: types.StringValue("app")}
+	desired := open
+	desired.UID = types.StringValue("bound")
+	merge := func() (*AutoscalingPolicyResource, error) {
+		m := AutoscalingPolicyModel{TargetRefs: customfield.NewObjectListMust(ctx, []TargetRefModel{open, desired})}
+		return m.ToResourceFromBase(ctx, base)
+	}
+	if _, err := merge(); err == nil {
+		t.Fatal("ambiguous UID change selected a namespace by position")
+	}
+	desired.Namespace = types.StringValue("blue")
+	ap, err := merge()
+	if err != nil {
+		t.Fatal(err)
+	}
+	refs := ap.Spec.TargetRefs
+	if len(refs) != 2 || refs[0].Namespace != "green" || refs[0].UID != "other" || refs[1].Namespace != "blue" || refs[1].UID != "bound" {
+		t.Fatalf("target selector changed: %#v", refs)
+	}
+}

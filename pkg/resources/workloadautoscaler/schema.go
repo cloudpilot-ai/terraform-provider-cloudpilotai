@@ -9,6 +9,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
@@ -72,6 +73,14 @@ func waConfigurationAttributes(ctx context.Context) map[string]schema.Attribute 
 			Description: "Enable proactive update automatically for new workloads once recommendations are ready.",
 			Optional:    true,
 		},
+		"max_recommendation_concurrency": schema.Int64Attribute{
+			Description: "Maximum concurrent recommendations (1 to 25). The server default is 5. Omit to leave unmanaged.",
+			Optional:    true, Validators: commonvalidators.Int64Between(1, 25),
+		},
+		"recommendation_failure_grace_hours": schema.Int64Attribute{
+			Description: "Hours to retain a valid recommendation after a required query fails (0 to 72). Zero disables retention. The server default is 12. Omit to leave unmanaged.",
+			Optional:    true, Validators: commonvalidators.Int64Between(0, 72),
+		},
 		"limiter_quota_per_window": schema.Int64Attribute{
 			Description: "Maximum Workload Autoscaler operations permitted per limiter window. Must be greater than zero. When omitted, Terraform does not manage the server value.",
 			Optional:    true,
@@ -119,6 +128,7 @@ func waPolicyAttributes(ctx context.Context) map[string]schema.Attribute {
 			CustomType:  customfield.NewNestedObjectListType[api.AutoscalingPolicyModel](ctx),
 			NestedObject: schema.NestedAttributeObject{
 				Attributes: autoscalingPolicyAttributes(ctx),
+				Validators: []validator.Object{policyValidator{}},
 			},
 		},
 
@@ -271,7 +281,8 @@ func autoscalingPolicyAttributes(ctx context.Context) map[string]schema.Attribut
 
 		"target_refs": targetRefsAttribute(ctx),
 
-		"update_schedules": updateSchedulesAttribute(ctx),
+		"recommendation_schedules": recommendationSchedulesAttribute(ctx),
+		"update_schedules":         updateSchedulesAttribute(ctx),
 
 		"limit_policies": limitPoliciesAttribute(ctx),
 
@@ -280,7 +291,7 @@ func autoscalingPolicyAttributes(ctx context.Context) map[string]schema.Attribut
 			Optional:    true,
 		},
 		"startup_boost_recommendation_policy_name": schema.StringAttribute{
-			Description: "Independent RecommendationPolicy for startup resources. Must differ from recommendation_policy_name. An empty string clears the reference and uses legacy multipliers.", Optional: true,
+			Description: "Dedicated RecommendationPolicy for startup resources. Required when enabled and must differ from the default and scheduled policies. Omit to preserve an existing reference. An empty string clears the reference when disabled.", Optional: true,
 		},
 		"startup_boost_update_resources": schema.ListAttribute{
 			Description: "Resources eligible for startup boost: cpu and/or memory. Must contain at least one resource and overlap update_resources when boost is enabled. Omit to preserve the server value; new policies default to both resources.", Optional: true, ElementType: types.StringType,
@@ -294,14 +305,8 @@ func autoscalingPolicyAttributes(ctx context.Context) map[string]schema.Attribut
 			Description: "Minimum ready duration before removing the boost (e.g. '3m'). Omit to preserve; an empty string resets the duration to zero.",
 			Optional:    true,
 		},
-		"startup_boost_multiplier_cpu": schema.StringAttribute{
-			Description: "CPU startup multiplier as a numeric string from 1.0 to 5.0, for example `2.0`. Omit to preserve; an empty string clears this multiplier.",
-			Optional:    true,
-		},
-		"startup_boost_multiplier_memory": schema.StringAttribute{
-			Description: "Memory startup multiplier as a numeric string from 1.0 to 5.0, for example `2.0`. Omit to preserve; an empty string clears this multiplier.",
-			Optional:    true,
-		},
+		"startup_boost_multiplier_cpu":    deprecatedStartupMultiplier(),
+		"startup_boost_multiplier_memory": deprecatedStartupMultiplier(),
 		"in_place_fallback_default_policy": schema.StringAttribute{
 			Description: "Default action when in-place update cannot continue. Allowed values: `recreate`, `hold`. When omitted, CloudPilot defaults DaemonSet targets to `hold` and other supported targets to `recreate`.",
 			Optional:    true,
@@ -361,6 +366,8 @@ func proactiveFilterAttributes() map[string]schema.Attribute {
 			Optional:    true,
 			ElementType: types.StringType,
 		},
+		"cpu_hpa_states":        hpaStateFilter("CPU"),
+		"memory_hpa_states":     hpaStateFilter("memory"),
 		"startup_boost_enabled": schema.BoolAttribute{Description: "Filter workloads by whether startup boost is enabled.", Optional: true},
 		"optimized": schema.BoolAttribute{
 			Description: "Filter by whether the workload is optimized.",
@@ -376,6 +383,10 @@ func targetRefsAttribute(ctx context.Context) schema.ListNestedAttribute {
 		CustomType:  customfield.NewNestedObjectListType[api.TargetRefModel](ctx),
 		NestedObject: schema.NestedAttributeObject{
 			Attributes: map[string]schema.Attribute{
+				"uid": schema.StringAttribute{
+					Description: "Bind the policy to one workload UID. Enabling a bound policy requires a cluster reporting supports_scheduled_vpa. Omit to preserve a binding. An empty string removes it.",
+					Optional:    true,
+				},
 				"api_version": schema.StringAttribute{
 					Description: "API version (e.g. 'apps/v1').",
 					Required:    true,

@@ -179,3 +179,251 @@ func TestAutoscalingPolicyRawJSONRetainsUnknownFieldsAcrossSelectorReordering(t 
 		t.Fatalf("target fields attached to the wrong selector: %s", encoded)
 	}
 }
+
+func requirePolicyField[T any](t *testing.T, value any) T {
+	t.Helper()
+	field, ok := value.(T)
+	if !ok {
+		t.Fatalf("unexpected field type %T, want %T", value, field)
+	}
+	return field
+}
+
+func TestStartupMultipliersNeverReturnInPolicyWrites(t *testing.T) {
+	ctx := t.Context()
+	raw := []byte(`{"name":"app","spec":{"recommendationPolicyName":"steady","resourceStartupBoost":{"enabled":true,
+		"recommendationPolicyName":"warm","resourceMultipliers":{"cpu":"2","memory":"3"},
+		"updateResources":["cpu"],"minBoostDuration":"3m","minReadyDuration":"30s","futureBoost":false}}}`)
+	var base AutoscalingPolicyResource
+	if err := json.Unmarshal(raw, &base); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		model AutoscalingPolicyModel
+	}{
+		{"unmanaged startup", AutoscalingPolicyModel{Priority: types.Int64Value(2)}},
+		{"mixed inputs", AutoscalingPolicyModel{StartupBoostEnabled: types.BoolValue(true),
+			StartupBoostRecommendationPolicyName: types.StringValue("warm"),
+			StartupBoostMultiplierCPU:            types.StringValue("4"), StartupBoostMultiplierMemory: types.StringValue("2")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			updated, err := tc.model.ToResourceFromBase(ctx, &base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := json.Marshal(updated)
+			if err != nil {
+				t.Fatal(err)
+			}
+			boost := requirePolicyField[map[string]any](t, decodePolicySpec(t, data)["resourceStartupBoost"])
+			want := map[string]any{"enabled": true, "recommendationPolicyName": "warm", "updateResources": []any{"cpu"},
+				"minBoostDuration": "3m", "minReadyDuration": "30s", "futureBoost": false}
+			if !reflect.DeepEqual(boost, want) {
+				t.Fatalf("unexpected startup payload: %s", data)
+			}
+		})
+	}
+	imported := AutoscalingPolicyModelFromResource(ctx, &base)
+	if !imported.StartupBoostMultiplierCPU.IsNull() || !imported.StartupBoostMultiplierMemory.IsNull() {
+		t.Error("import resurrected retired multipliers")
+	}
+}
+
+func TestStartupPolicyRejectsLegacyOnlyBeforeWrite(t *testing.T) {
+	model := AutoscalingPolicyModel{StartupBoostEnabled: types.BoolValue(true), StartupBoostMultiplierCPU: types.StringValue("2")}
+	if _, err := model.ToResource(t.Context()); err == nil {
+		t.Error("enabled startup without a policy was accepted")
+	}
+	base := &AutoscalingPolicyResource{Spec: AutoscalingPolicySpec{ResourceStartupBoost: &WorkloadStartupResourceBoost{Enabled: true, RecommendationPolicyName: "warm"}}}
+	if _, err := model.ToResourceFromBase(t.Context(), base); err == nil {
+		t.Error("legacy-only config bypassed the migration check at apply")
+	}
+	model.StartupBoostMultiplierCPU = types.StringNull()
+	if _, err := model.ToResourceFromBase(t.Context(), base); err != nil {
+		t.Fatalf("unable to inherit a dedicated policy after migration: %v", err)
+	}
+}
+
+func TestStartupPolicyChecksMergedReferencesAndScope(t *testing.T) {
+	ctx := t.Context()
+	for _, tc := range []struct {
+		name, startup     string
+		managed, selected []string
+		ok                bool
+	}{
+		{"valid", "warm-up", nil, nil, true},
+		{"overlap", "warm-up", []string{"memory"}, []string{"memory", "cpu"}, true},
+		{"blank", "  ", nil, nil, false},
+		{"malformed", "Bad.Name", nil, nil, false},
+		{"steady", "steady", nil, nil, false},
+		{"scheduled", "peak", nil, nil, false},
+		{"disabled resources", "warm-up", []string{}, nil, false},
+		{"disjoint", "warm-up", []string{"cpu"}, []string{"memory"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := AutoscalingPolicyResource{Spec: AutoscalingPolicySpec{
+				RecommendationPolicyName: "steady", UpdateResources: tc.managed,
+				ResourceStartupBoost: &WorkloadStartupResourceBoost{Enabled: true, RecommendationPolicyName: "prior", UpdateResources: tc.selected},
+				RecommendationSchedule: &RecommendationSchedule{Rules: []RecommendationScheduleRule{{
+					Name: "am", Schedule: "TZ=UTC 0 9 * * *", Duration: "1h", RecommendationPolicyName: "peak",
+				}}},
+			}}
+			// Only the reference is set in the plan. The remaining constraints come from GET.
+			model := AutoscalingPolicyModel{StartupBoostRecommendationPolicyName: types.StringValue(tc.startup)}
+			_, err := model.ToResourceFromBase(ctx, &base)
+			if (err == nil) != tc.ok {
+				t.Fatalf("wanted valid=%v, got %v", tc.ok, err)
+			}
+			if base.Spec.ResourceStartupBoost.RecommendationPolicyName != "prior" {
+				t.Fatal("modified GET result")
+			}
+			model.StartupBoostEnabled = types.BoolValue(false)
+			if _, err = model.ToResourceFromBase(ctx, &base); err != nil {
+				t.Fatalf("disable: %v", err)
+			}
+		})
+	}
+}
+
+func TestRecommendationScheduleContract(t *testing.T) {
+	ctx := t.Context()
+	rule := RecommendationScheduleModel{Name: types.StringValue("peak"), Schedule: types.StringValue("CRON_TZ=UTC 0 9 * * 1-5"), Duration: types.StringValue("30m")}
+	for _, tc := range []struct {
+		name, expr, duration string
+		valid                bool
+	}{
+		{"valid", "TZ=UTC 0 9 * * 1-5", "30m", true},
+		{"zone", "CRON_TZ=Asia/Tokyo 0 */4 * * *", "15m", true},
+		{"implicit zone", "0 9 * * 1-5", "30m", false},
+		{"local time", "TZ=Local 0 9 * * *", "1m", false},
+		{"invalid zone", "TZ=Atlas/Fictional 0 9 * * *", "10s", false},
+		{"invalid cron", "TZ=UTC 0 55 * * *", "10s", false},
+		{"tabs", "TZ=UTC\t0\t9\t*\t*\t*", "10s", false},
+		{"empty duration", "TZ=UTC 0 9 * * *", "", false},
+		{"zero duration", "TZ=UTC 0 9 * * *", "0s", false},
+		{"negative duration", "TZ=UTC 0 9 * * *", "-2m", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			item := rule
+			item.Schedule = types.StringValue(tc.expr)
+			item.Duration = types.StringValue(tc.duration)
+			model := AutoscalingPolicyModel{RecommendationSchedules: customfield.NewObjectListMust(ctx, []RecommendationScheduleModel{item})}
+			if _, err := model.ToResource(ctx); (err == nil) != tc.valid {
+				t.Fatalf("valid=%v, err=%v", tc.valid, err)
+			}
+		})
+	}
+	empty := rule
+	empty.Name = types.StringValue(" ")
+	for _, rules := range [][]RecommendationScheduleModel{{rule, rule}, {empty}} {
+		model := AutoscalingPolicyModel{RecommendationSchedules: customfield.NewObjectListMust(ctx, rules)}
+		if _, err := model.ToResource(ctx); err == nil {
+			t.Error("expected non-empty unique names")
+		}
+	}
+}
+
+func TestRecommendationSchedulePreservesFieldsByNameAndCanClear(t *testing.T) {
+	ctx := t.Context()
+	raw := []byte(`{"name":"example","spec":{"recommendationPolicyName":"steady","recommendationSchedule":{"future":0,"rules":[
+		{"name":"first","schedule":"TZ=UTC 0 9 * * *","duration":"1h","recommendationPolicyName":"peak","useRelativeHistoryData":true,"futureRule":false},
+		{"name":"second","schedule":"TZ=UTC 0 9 * * *","duration":"2h","recommendationPolicyName":"late","useRelativeHistoryData":true,"futureRule":true}]}}}`)
+	var base AutoscalingPolicyResource
+	if err := json.Unmarshal(raw, &base); err != nil {
+		t.Fatal(err)
+	}
+	m := AutoscalingPolicyModelFromResource(ctx, &base)
+	rules, diags := m.RecommendationSchedules.AsStructSliceT(ctx)
+	if diags.HasError() || len(rules) != 2 {
+		t.Fatalf("read: %v %v", diags, rules)
+	}
+	rules[0].UseRelativeHistoryData = types.BoolNull()
+	rules[0].RecommendationPolicyName = types.StringNull()
+	rules[1].UseRelativeHistoryData = types.BoolValue(false)
+	rules[1].RecommendationPolicyName = types.StringValue("")
+	m.RecommendationSchedules = customfield.NewObjectListMust(ctx, []RecommendationScheduleModel{rules[1], rules[0]})
+	write := func() map[string]any {
+		t.Helper()
+		ap, err := m.ToResourceFromBase(ctx, &base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := json.Marshal(ap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return decodePolicySpec(t, data)
+	}
+	got := requirePolicyField[map[string]any](t, write()["recommendationSchedule"])
+	items := requirePolicyField[[]any](t, got["rules"])
+	if len(items) != 2 {
+		t.Fatalf("rules=%v", items)
+	}
+	first := requirePolicyField[map[string]any](t, items[0])
+	second := requirePolicyField[map[string]any](t, items[1])
+	if got["future"] != float64(0) || first["name"] != "second" || first["futureRule"] != true || first["recommendationPolicyName"] != nil || first["useRelativeHistoryData"] != nil ||
+		second["name"] != "first" || second["futureRule"] != false || second["recommendationPolicyName"] != "peak" || second["useRelativeHistoryData"] != true {
+		t.Fatalf("reordered rules=%v", got)
+	}
+	m.RecommendationSchedules = customfield.NullObjectList[RecommendationScheduleModel](ctx)
+	if !reflect.DeepEqual(write()["recommendationSchedule"], decodePolicySpec(t, raw)["recommendationSchedule"]) {
+		t.Fatal("omission changed policy")
+	}
+	m.RecommendationSchedules = customfield.NewObjectListMust(ctx, []RecommendationScheduleModel{})
+	if _, ok := write()["recommendationSchedule"]; ok {
+		t.Fatal("schedule restored after explicit clear")
+	}
+}
+
+func TestAutoscalingPolicyTargetUIDMatchesReorderedObjects(t *testing.T) {
+	ctx := t.Context()
+	var base AutoscalingPolicyResource
+	if err := json.Unmarshal([]byte(`{"name":"demo","spec":{"targetRefs":[
+		{"apiVersion":"apps/v1","kind":"Deployment","name":"app","uid":"old","namespace":"blue","future":"first"},
+		{"apiVersion":"apps/v1","kind":"Deployment","name":"app","uid":"new","namespace":"green","future":"second"}]}}`), &base); err != nil {
+		t.Fatal(err)
+	}
+	m := AutoscalingPolicyModelFromResource(ctx, &base)
+	refs, diags := m.TargetRefs.AsStructSliceT(ctx)
+	if diags.HasError() || len(refs) != 2 || refs[1].UID.ValueString() != "new" {
+		t.Fatal("missing UID on read")
+	}
+	refs[1].Namespace = types.StringNull()
+	refs[0].Namespace = types.StringNull()
+	m.TargetRefs = customfield.NewObjectListMust(ctx, []TargetRefModel{refs[1], refs[0]})
+	updated, err := m.ToResourceFromBase(ctx, &base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(updated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets := requirePolicyField[[]any](t, decodePolicySpec(t, encoded)["targetRefs"])
+	if len(targets) != 2 {
+		t.Fatalf("targets=%v", targets)
+	}
+	target := requirePolicyField[map[string]any](t, targets[0])
+	if target["uid"] != "new" || target["namespace"] != "green" || target["future"] != "second" {
+		t.Fatalf("wrong UID or inherited fields: %v", target)
+	}
+}
+
+func TestWorkloadAutoscalerFilterWireNames(t *testing.T) {
+	base := EnableProactiveModel{CPUHPAStates: &[]types.String{types.StringValue("compatible")}, MemoryHPAStates: &[]types.String{types.StringValue("paused"), types.StringValue("unknown")}, StartupBoostEnabled: types.BoolValue(false)}
+	for disable, request := range map[bool]WAProactiveUpdateRequest{false: base.ToRequest(), true: DisableProactiveModel(base).ToRequest()} {
+		data, err := json.Marshal(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var payload map[string]any
+		if err = json.Unmarshal(data, &payload); err != nil {
+			t.Fatal(err)
+		}
+		want := map[string]any{"cpuHpaStates": []any{"compatible"}, "memoryHpaStates": []any{"paused", "unknown"}, "startupBoostEnabled": false}
+		if !reflect.DeepEqual(payload["listFilter"], want) || payload["disableProactiveUpdate"] != disable {
+			t.Fatalf("payload=%s", data)
+		}
+	}
+}

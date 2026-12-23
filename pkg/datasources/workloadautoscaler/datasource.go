@@ -60,6 +60,16 @@ func (d *WorkloadAutoscalerDataSource) Read(ctx context.Context, req datasource.
 		return
 	}
 
+	data.SupportsScheduledVPA = types.BoolPointerValue(conf.SupportsScheduledVPA)
+	data.SupportsHPA = types.BoolPointerValue(conf.SupportsHPA)
+	data.MaxRecommendationConcurrency = types.Int64Null()
+	if conf.MaxRecommendationConcurrency != nil {
+		data.MaxRecommendationConcurrency = types.Int64Value(int64(*conf.MaxRecommendationConcurrency))
+	}
+	data.RecommendationFailureGraceHours = types.Int64Null()
+	if conf.RecommendationFailureGraceHours != nil {
+		data.RecommendationFailureGraceHours = types.Int64Value(int64(*conf.RecommendationFailureGraceHours))
+	}
 	data.Enabled = boolPtrToValue(conf.EnableWorkloadAutoscaler)
 	data.Installed = boolPtrToValue(conf.WorkloadAutoscalerInstalled)
 

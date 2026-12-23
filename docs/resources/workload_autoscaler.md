@@ -72,6 +72,8 @@ resource "cloudpilotai_workload_autoscaler" "example" {
 
 ```terraform
 enable_new_workloads_proactive_update          = false
+max_recommendation_concurrency                = 5
+recommendation_failure_grace_hours            = 12
 limiter_quota_per_window                      = 5
 limiter_burst                                 = 10
 limiter_window_seconds                        = 30
@@ -89,14 +91,35 @@ recommendation_policies = [
     jvm_min_heap_xms_ratio_of_memory = "0.25"
     jvm_recent_non_heap_window       = "2h"
     jvm_heap_used_percentile         = 20
+    request_max_memory               = "2Gi"
+  },
+  {
+    name                  = "startup"
+    history_window_cpu    = "24h"
+    history_window_memory = "48h"
+    evaluation_period     = "1m"
+    buffer_cpu            = "50%"
   }
 ]
 
 autoscaling_policies = [
   {
-    name                         = "default-ap"
-    recommendation_policy_name   = "java"
-    disable_runtime_optimization = false
+    name                                     = "default-ap"
+    recommendation_policy_name               = "java"
+    disable_runtime_optimization             = false
+    startup_boost_enabled                    = true
+    startup_boost_recommendation_policy_name = "startup"
+    startup_boost_update_resources           = ["cpu"]
+    startup_boost_min_boost_duration         = "5m"
+    startup_boost_min_ready_duration         = "30s"
+    recommendation_schedules = [
+      {
+        name                      = "weekday"
+        schedule                  = "TZ=UTC 0 9 * * 1-5"
+        duration                  = "8h"
+        use_relative_history_data = true
+      }
+    ]
     in_place_fallback_reason_policies = {
       JVMHeapDrift = "hold"
     }
@@ -117,6 +140,24 @@ autoscaling_policies = [
 ```
 
 An explicitly configured `kubeconfig` must contain working auth for the target cluster. When `kubeconfig` is omitted, the provider generates an execution-local path without storing it in Terraform state. GKE access uses `gcp_project_id` and `gcp_cluster_location` when set, then falls back to cluster metadata and local gcloud credentials. EKS access uses `aws_profile`, `aws_assume_role`, or the ambient AWS credential chain.
+
+## Upgrading Workload Autoscaler policies
+
+1. Migrate enabled Startup Boost policies to a dedicated RecommendationPolicy. Set `startup_boost_recommendation_policy_name` to a name distinct from the default and every scheduled policy. The selected startup resources must overlap the managed resources.
+2. Remove `startup_boost_multiplier_cpu` and `startup_boost_multiplier_memory` from configuration. Both are deprecated. Existing values remain readable in Terraform state until removed. The provider ignores them and never sends them to the API. A plan with only the old multipliers cannot enable Startup Boost.
+3. Update the Workload Autoscaler CRDs and controller before using schedules. Check `supports_scheduled_vpa` on the data source. The API checks policy existence and cluster support. An older server that could drop a UID or HPA filter must be upgraded before using those fields.
+
+Before enabling UID-bound targets or writing recommendation schedules, verify that the cluster reports `supports_scheduled_vpa = true`. Older Agents may drop UID restrictions. The provider uses scheduled VPA support as a conservative check because the API has no separate UID capability. Install or upgrade the components first, then enable the policies in a subsequent apply. A cluster reporting false can still clear schedules or disable an enabled policy without changing its schedule.
+
+Set the namespace or label selector when changing the UID of one of several same-named targets. The provider rejects ambiguous changes to avoid copying a different target's settings.
+
+Back up policies before changing versions. Older providers can drop UID restrictions or write obsolete multipliers again. Remove unsupported settings and prepare compatible policies before rolling back.
+
+A refresh does not rewrite remote policies. When enabling a boost with deprecated inputs still present, specify the dedicated policy name explicitly. After removing deprecated inputs, you can omit the name to preserve an existing reference on update. To clear it, disable Startup Boost and set the name to an empty string.
+
+`recommendation_schedules` selects the steady policy independently of `update_schedules`. Later matching rules win. An omitted list preserves the server configuration. An empty list removes all rules. Leave the recommendation settings null to preserve the server values. Setting `recommendation_failure_grace_hours` to zero disables retention.
+
+An absolute `request_max_cpu` or `request_max_memory` caps the Pod total for that resource. A controller supporting shared RequestMax can redistribute unused shares to eligible containers without increasing a request that already meets demand. Percentage limits retain their per-container behavior. The controller owns the allocation and activity evidence.
 
 <!-- schema generated by tfplugindocs -->
 ## Schema
@@ -142,7 +183,9 @@ An explicitly configured `kubeconfig` must contain working auth for the target c
 - `limiter_burst` (Number) Maximum burst size for the Workload Autoscaler limiter. Must be greater than zero. When omitted, Terraform does not manage the server value.
 - `limiter_quota_per_window` (Number) Maximum Workload Autoscaler operations permitted per limiter window. Must be greater than zero. When omitted, Terraform does not manage the server value.
 - `limiter_window_seconds` (Number) Workload Autoscaler limiter window in seconds. Must be greater than zero. When omitted, Terraform does not manage the server value.
+- `max_recommendation_concurrency` (Number) Maximum concurrent recommendations (1 to 25). The server default is 5. Omit to leave unmanaged.
 - `preempted_pod_gc_ttl` (String) Go-style duration before a preempted pod is garbage-collected, for example `30m` or `1h30m`. When omitted, Terraform does not manage the server value.
+- `recommendation_failure_grace_hours` (Number) Hours to retain a valid recommendation after a required query fails (0 to 72). Zero disables retention. The server default is 12. Omit to leave unmanaged.
 - `recommendation_policies` (Attributes List) RecommendationPolicy resources managed by Terraform. Omit to leave policies unmanaged; use an empty list to delete policies previously managed by this resource when no managed AutoscalingPolicy still references them. (see [below for nested schema](#nestedatt--recommendation_policies))
 - `storage_class` (String) StorageClass name for the VictoriaMetrics persistent volume. An empty string uses the cluster default. Changing a managed value reinstalls the Workload Autoscaler components.
 
@@ -165,12 +208,13 @@ Optional:
 - `limit_policies` (Attributes List) Per-resource limit policies. Null action fields preserve the current mode unless another action is explicitly selected. Selecting a new action replaces the previous mode. (see [below for nested schema](#nestedatt--autoscaling_policies--limit_policies))
 - `on_policy_removal` (String) How EVPA restores Pods toward baseline resources when the generated policy configuration is removed. Allowed values: `off`, `recreate`, `inplace`. New policies default to `off`.
 - `priority` (Number) Signed 32-bit priority used when multiple policies match the same workload. Higher values take precedence; ties use the oldest policy. New policies default to 0.
+- `recommendation_schedules` (Attributes List) Ordered time windows for choosing a RecommendationPolicy. Later matches win. Omit to preserve existing rules or set [] to remove them. Requires scheduled VPA support. (see [below for nested schema](#nestedatt--autoscaling_policies--recommendation_schedules))
 - `startup_boost_enabled` (Boolean) Enable startup resource boost for newly created pods.
 - `startup_boost_min_boost_duration` (String) Minimum duration for the startup boost (e.g. '5m'). Omit to preserve; an empty string resets the duration to zero.
 - `startup_boost_min_ready_duration` (String) Minimum ready duration before removing the boost (e.g. '3m'). Omit to preserve; an empty string resets the duration to zero.
-- `startup_boost_multiplier_cpu` (String) CPU startup multiplier as a numeric string from 1.0 to 5.0, for example `2.0`. Omit to preserve; an empty string clears this multiplier.
-- `startup_boost_multiplier_memory` (String) Memory startup multiplier as a numeric string from 1.0 to 5.0, for example `2.0`. Omit to preserve; an empty string clears this multiplier.
-- `startup_boost_recommendation_policy_name` (String) Independent RecommendationPolicy for startup resources. Must differ from recommendation_policy_name. An empty string clears the reference and uses legacy multipliers.
+- `startup_boost_multiplier_cpu` (String, Deprecated) Deprecated. Retained for existing configurations and state. Ignored on writes.
+- `startup_boost_multiplier_memory` (String, Deprecated) Deprecated. Retained for existing configurations and state. Ignored on writes.
+- `startup_boost_recommendation_policy_name` (String) Dedicated RecommendationPolicy for startup resources. Required when enabled and must differ from the default and scheduled policies. Omit to preserve an existing reference. An empty string clears the reference when disabled.
 - `startup_boost_update_resources` (List of String) Resources eligible for startup boost: cpu and/or memory. Must contain at least one resource and overlap update_resources when boost is enabled. Omit to preserve the server value; new policies default to both resources.
 - `target_refs` (Attributes List) Target workload references. (see [below for nested schema](#nestedatt--autoscaling_policies--target_refs))
 - `update_resources` (List of String) Resources to optimize. Allowed values: `cpu`, `memory`. Omit to preserve the server value; new policies default to both resources. An empty list disables resource management.
@@ -191,6 +235,21 @@ Optional:
 - `remove_limit` (Boolean) Set to true to remove the resource limit, or false to disable this action. At most one of `remove_limit = true`, `keep_limit = true`, a non-empty `multiplier`, or a non-empty `auto_headroom` may be selected.
 
 
+<a id="nestedatt--autoscaling_policies--recommendation_schedules"></a>
+### Nested Schema for `autoscaling_policies.recommendation_schedules`
+
+Required:
+
+- `duration` (String) Positive duration of the window, for example `8h`.
+- `name` (String) Unique rule name.
+- `schedule` (String) Five cron fields with an explicit IANA time zone, for example `TZ=UTC 0 9 * * 1-5`.
+
+Optional:
+
+- `recommendation_policy_name` (String) RecommendationPolicy used during the window. Omit to preserve the existing rule or use the default policy for a new rule. An empty string resets to the default.
+- `use_relative_history_data` (Boolean) Use history from periods where this rule won. Omit to preserve the current setting. Defaults to false for new rules.
+
+
 <a id="nestedatt--autoscaling_policies--target_refs"></a>
 ### Nested Schema for `autoscaling_policies.target_refs`
 
@@ -204,6 +263,7 @@ Optional:
 - `label_selector` (Attributes) Kubernetes label selector for matching workloads. Omit to preserve the server value; an empty object clears the selector. Within a nonempty object, omitted children are preserved. (see [below for nested schema](#nestedatt--autoscaling_policies--target_refs--label_selector))
 - `name` (String) Workload name. Leave empty to match all workloads of this kind.
 - `namespace` (String) Namespace. Leave empty to match all namespaces.
+- `uid` (String) Bind the policy to one workload UID. Enabling a bound policy requires a cluster reporting supports_scheduled_vpa. Omit to preserve a binding. An empty string removes it.
 
 <a id="nestedatt--autoscaling_policies--target_refs--label_selector"></a>
 ### Nested Schema for `autoscaling_policies.target_refs.label_selector`
@@ -261,7 +321,9 @@ Optional:
 Optional:
 
 - `autoscaling_policy_names` (List of String) Filter by autoscaling policy names.
+- `cpu_hpa_states` (List of String) Filter workloads by CPU HPA state. Use paused, compatible, none or unknown.
 - `disable_proactive_update` (Boolean) Filter by whether proactive update is disabled on the workload.
+- `memory_hpa_states` (List of String) Filter workloads by memory HPA state. Use paused, compatible, none or unknown.
 - `namespaces` (List of String) Namespaces to filter workloads. Leave empty to match all namespaces.
 - `optimization_states` (List of String) Filter by optimization states.
 - `optimized` (Boolean) Filter by whether the workload is optimized.
@@ -279,7 +341,9 @@ Optional:
 Optional:
 
 - `autoscaling_policy_names` (List of String) Filter by autoscaling policy names.
+- `cpu_hpa_states` (List of String) Filter workloads by CPU HPA state. Use paused, compatible, none or unknown.
 - `disable_proactive_update` (Boolean) Filter by whether proactive update is disabled on the workload.
+- `memory_hpa_states` (List of String) Filter workloads by memory HPA state. Use paused, compatible, none or unknown.
 - `namespaces` (List of String) Namespaces to filter workloads. Leave empty to match all namespaces.
 - `optimization_states` (List of String) Filter by optimization states.
 - `optimized` (Boolean) Filter by whether the workload is optimized.

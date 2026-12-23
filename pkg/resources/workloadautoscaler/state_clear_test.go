@@ -243,3 +243,150 @@ func policyJSON(t *testing.T, value any) []byte {
 	}
 	return data
 }
+
+func TestStartupMultiplierInputsAreDeprecatedAndStateOnly(t *testing.T) {
+	ctx := t.Context()
+	attrs := autoscalingPolicyAttributes(ctx)
+	for _, name := range []string{"startup_boost_multiplier_cpu", "startup_boost_multiplier_memory"} {
+		if attrs[name].GetDeprecationMessage() == "" {
+			t.Fatalf("missing deprecation warning for %s", name)
+		}
+	}
+	for _, v := range []types.String{types.StringNull(), types.StringValue(""), types.StringValue("2.0")} {
+		state := api.AutoscalingPolicyModel{StartupBoostMultiplierCPU: v, StartupBoostMultiplierMemory: v}
+		got := preserveAutoscalingPolicyStateRepresentation(ctx, api.AutoscalingPolicyModel{}, state)
+		if !got.StartupBoostMultiplierCPU.Equal(v) || !got.StartupBoostMultiplierMemory.Equal(v) {
+			t.Fatalf("drift for %v", v)
+		}
+		ap, err := got.ToResource(ctx)
+		if err != nil || ap.Spec.ResourceStartupBoost != nil {
+			t.Fatalf("deprecated values created startup block: %v, %v", ap, err)
+		}
+	}
+}
+
+func TestStartupConfigValidationDefersUnknownAndInheritedValues(t *testing.T) {
+	ctx := t.Context()
+	for _, tc := range []struct {
+		name            string
+		enabled         bool
+		startup, legacy types.String
+		wantError       bool
+	}{
+		{"legacy only", true, types.StringNull(), types.StringValue("2"), true},
+		{"mixed", true, types.StringValue("warm"), types.StringValue("2"), false},
+		{"disabled", false, types.StringNull(), types.StringValue("2"), false},
+		{"inherit from API", true, types.StringNull(), types.StringNull(), false},
+		{"unknown", true, types.StringUnknown(), types.StringValue("2"), false},
+		{"empty", true, types.StringValue(""), types.StringNull(), true},
+		{"same name", true, types.StringValue("steady"), types.StringNull(), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			policy := api.AutoscalingPolicyModel{RecommendationPolicyName: types.StringValue("steady"), StartupBoostEnabled: types.BoolValue(tc.enabled), StartupBoostRecommendationPolicyName: tc.startup, StartupBoostMultiplierCPU: tc.legacy}
+			value := customfield.NewObjectMust(ctx, &policy)
+			var response validator.ObjectResponse
+			policyValidator{}.ValidateObject(ctx, validator.ObjectRequest{ConfigValue: value.ObjectValue}, &response)
+			if response.Diagnostics.HasError() != tc.wantError {
+				t.Fatalf("diagnostics: %v", response.Diagnostics)
+			}
+		})
+	}
+}
+
+func TestWARecommendationSettingsRoundTrip(t *testing.T) {
+	ctx := t.Context()
+	settings := waConfigurationAttributes(ctx)
+	for _, tc := range []struct {
+		key      string
+		min, max int64
+	}{
+		{"max_recommendation_concurrency", 1, 25},
+		{"recommendation_failure_grace_hours", 0, 72},
+	} {
+		for _, v := range []int64{tc.min - 1, tc.min, tc.max, tc.max + 1} {
+			var response validator.Int64Response
+			attr, ok := settings[tc.key].(interface{ Int64Validators() []validator.Int64 })
+			if !ok {
+				t.Fatalf("missing validators on %s", tc.key)
+			}
+			for _, check := range attr.Int64Validators() {
+				check.ValidateInt64(ctx, validator.Int64Request{ConfigValue: types.Int64Value(v)}, &response)
+			}
+			if response.Diagnostics.HasError() != (v < tc.min || v > tc.max) {
+				t.Fatalf("%s=%d, diagnostics=%v", tc.key, v, response.Diagnostics)
+			}
+		}
+	}
+	config := WorkloadAutoscalerModel{MaxRecommendationConcurrency: types.Int64Value(25), RecommendationFailureGraceHours: types.Int64Value(0)}.ToWAConfiguration()
+	supported := true
+	config.SupportsHPA = &supported
+	config.SupportsScheduledVPA = &supported
+	encoded, err := json.Marshal(config)
+	if err != nil || string(encoded) != `{"maxRecommendationConcurrency":25,"recommendationFailureGraceHours":0}` {
+		t.Fatalf("wire config=%s err=%v", encoded, err)
+	}
+	var data WorkloadAutoscalerModel
+	mergeWAConfigurationFromAPI(&data, config, false)
+	if !data.MaxRecommendationConcurrency.IsNull() || !data.RecommendationFailureGraceHours.IsNull() {
+		t.Fatal("unmanaged settings appeared in state")
+	}
+	mergeWAConfigurationFromAPI(&data, config, true)
+	if data.MaxRecommendationConcurrency.ValueInt64() != 25 || !data.RecommendationFailureGraceHours.Equal(types.Int64Value(0)) {
+		t.Fatal("import lost explicit zero")
+	}
+	data.MaxRecommendationConcurrency = types.Int64Unknown()
+	data.RecommendationFailureGraceHours = types.Int64Null()
+	if out := data.ToWAConfiguration(); out.MaxRecommendationConcurrency != nil || out.RecommendationFailureGraceHours != nil {
+		t.Fatal("unknown or omitted setting sent to API")
+	}
+}
+
+func TestRecommendationScheduleReadbackPreservesPrecedenceAndRepresentation(t *testing.T) {
+	ctx := t.Context()
+	a, b := api.RecommendationScheduleModel{Name: types.StringValue("a"), Duration: types.StringValue("1h")}, api.RecommendationScheduleModel{Name: types.StringValue("b"), RecommendationPolicyName: types.StringValue(""), UseRelativeHistoryData: types.BoolValue(false)}
+	prior := customfield.NewObjectListMust(ctx, []api.RecommendationScheduleModel{a, b})
+	a.Duration = types.StringValue("1h0m0s")
+	a.UseRelativeHistoryData = types.BoolValue(true)
+	b.RecommendationPolicyName = types.StringNull()
+	remote := customfield.NewObjectListMust(ctx, []api.RecommendationScheduleModel{b, a})
+	got := preserveRecommendationSchedules(ctx, prior, remote)
+	items, diags := got.AsStructSliceT(ctx)
+	if diags.HasError() || len(items) != 2 || items[0].Name.ValueString() != "b" || !items[0].RecommendationPolicyName.Equal(types.StringValue("")) || !items[0].UseRelativeHistoryData.Equal(types.BoolValue(false)) || items[1].Duration.ValueString() != "1h" || !items[1].UseRelativeHistoryData.IsNull() {
+		t.Fatalf("unexpected managed schedule state: %v %v", items, diags)
+	}
+	empty := customfield.NewObjectListMust(ctx, []api.RecommendationScheduleModel{})
+	omitted := customfield.NullObjectList[api.RecommendationScheduleModel](ctx)
+	if !preserveRecommendationSchedules(ctx, empty, omitted).Equal(empty) || !preserveRecommendationSchedules(ctx, omitted, remote).IsNull() {
+		t.Fatal("empty and unmanaged schedules were conflated")
+	}
+}
+
+func TestTargetUIDRefreshReservesManagedBindings(t *testing.T) {
+	ctx := t.Context()
+	ref := func(uid types.String) api.TargetRefModel {
+		return api.TargetRefModel{APIVersion: types.StringValue("apps/v1"), Kind: types.StringValue("Deployment"), Name: types.StringValue("app"), UID: uid}
+	}
+	for _, tc := range []struct {
+		uid    string
+		remote types.String
+	}{
+		{"bound", types.StringValue("bound")},
+		{"", types.StringNull()},
+	} {
+		wanted := customfield.NewObjectListMust(ctx, []api.TargetRefModel{ref(types.StringNull()), ref(types.StringValue(tc.uid))})
+		refresh := func(first types.String) customfield.NestedObjectList[api.TargetRefModel] {
+			bound, other := ref(first), ref(types.StringValue("other"))
+			bound.Namespace, other.Namespace = types.StringValue("blue"), types.StringValue("green")
+			remote := customfield.NewObjectListMust(ctx, []api.TargetRefModel{bound, other})
+			return preserveTargetRefsStateRepresentation(ctx, wanted, remote)
+		}
+		got := refresh(tc.remote)
+		if !wanted.Equal(got) {
+			t.Errorf("an unmanaged target consumed the binding for %q: %v", tc.uid, got)
+		}
+		changed, diags := refresh(types.StringValue("changed")).AsStructSliceT(ctx)
+		if diags.HasError() || len(changed) != 2 || changed[0].UID.ValueString() != "changed" || changed[0].Namespace.ValueString() != "blue" {
+			t.Errorf("external change to binding %q was hidden: %v", tc.uid, changed)
+		}
+	}
+}

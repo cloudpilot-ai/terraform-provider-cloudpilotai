@@ -45,6 +45,10 @@ type WAConfiguration struct {
 	WorkloadAutoscalerInstalled *bool   `json:"workloadAutoscalerInstalled,omitempty"`
 	WorkloadAutoscalerVersion   *string `json:"workloadAutoscalerVersion,omitempty"`
 
+	SupportsScheduledVPA                     *bool   `json:"supportsScheduledVPA,omitempty"`
+	SupportsHPA                              *bool   `json:"supportsHPA,omitempty"`
+	MaxRecommendationConcurrency             *int    `json:"maxRecommendationConcurrency,omitempty"`
+	RecommendationFailureGraceHours          *int    `json:"recommendationFailureGraceHours,omitempty"`
 	EnableNewWorkloadsProactiveUpdate        *bool   `json:"enableNewWorkloadsProactiveUpdate,omitempty"`
 	LimiterQuotaPerWindow                    *int    `json:"limiterQuotaPerWindow,omitempty"`
 	LimiterBurst                             *int    `json:"limiterBurst,omitempty"`
@@ -110,6 +114,7 @@ type AutoscalingPolicySpec struct {
 	RecommendationPolicyName   string                         `json:"recommendationPolicyName"`
 	DisableRuntimeOptimization bool                           `json:"disableRuntimeOptimization,omitempty"`
 	TargetRefs                 []TypedObjectReference         `json:"targetRefs,omitempty"`
+	RecommendationSchedule     *RecommendationSchedule        `json:"recommendationSchedule,omitempty"`
 	UpdateSchedule             []UpdateScheduleItem           `json:"updateSchedule,omitempty"`
 	UpdateResources            []string                       `json:"updateResources,omitempty"`
 	DriftThresholds            map[string]string              `json:"driftThresholds,omitempty"`
@@ -120,6 +125,7 @@ type AutoscalingPolicySpec struct {
 }
 
 type TypedObjectReference struct {
+	UID           string         `json:"uid,omitempty"`
 	APIVersion    string         `json:"apiVersion"`
 	Kind          string         `json:"kind"`
 	Name          string         `json:"name,omitempty"`
@@ -138,6 +144,18 @@ type LabelSelectorRequirement struct {
 	Values   []string `json:"values,omitempty"`
 }
 
+type RecommendationSchedule struct {
+	Rules []RecommendationScheduleRule `json:"rules,omitempty"`
+}
+
+type RecommendationScheduleRule struct {
+	Name                     string `json:"name"`
+	Schedule                 string `json:"schedule"`
+	Duration                 string `json:"duration"`
+	RecommendationPolicyName string `json:"recommendationPolicyName,omitempty"`
+	UseRelativeHistoryData   bool   `json:"useRelativeHistoryData,omitempty"`
+}
+
 type UpdateScheduleItem struct {
 	Name     string `json:"name"`
 	Schedule string `json:"schedule,omitempty"`
@@ -153,12 +171,14 @@ type ResourceLimitPolicy struct {
 }
 
 type WorkloadStartupResourceBoost struct {
-	RecommendationPolicyName string            `json:"recommendationPolicyName,omitempty"`
-	UpdateResources          []string          `json:"updateResources,omitempty"`
-	Enabled                  bool              `json:"enabled,omitempty"`
-	MinBoostDuration         string            `json:"minBoostDuration,omitempty"`
-	MinReadyDuration         string            `json:"minReadyDuration,omitempty"`
-	ResourceMultipliers      map[string]string `json:"resourceMultipliers,omitempty"`
+	RecommendationPolicyName string   `json:"recommendationPolicyName,omitempty"`
+	UpdateResources          []string `json:"updateResources,omitempty"`
+	Enabled                  bool     `json:"enabled,omitempty"`
+	MinBoostDuration         string   `json:"minBoostDuration,omitempty"`
+	MinReadyDuration         string   `json:"minReadyDuration,omitempty"`
+	// Keep the retired key known to jsonmerge so that it cannot be
+	// restored from an old GET response when updating unrelated fields.
+	ResourceMultipliers json.RawMessage `json:"resourceMultipliers,omitempty"`
 }
 
 type InPlaceFallback struct {
@@ -179,6 +199,8 @@ type WAWorkloadListFilter struct {
 	RecommendationPolicyNames []string `json:"recommendationPolicyNames,omitempty"`
 	RuntimeLanguages          []string `json:"runtimeLanguages,omitempty"`
 	Optimized                 *bool    `json:"optimized,omitempty"`
+	CPUHPAStates              []string `json:"cpuHpaStates,omitempty"`
+	MemoryHPAStates           []string `json:"memoryHpaStates,omitempty"`
 	StartupBoostEnabled       *bool    `json:"startupBoostEnabled,omitempty"`
 }
 

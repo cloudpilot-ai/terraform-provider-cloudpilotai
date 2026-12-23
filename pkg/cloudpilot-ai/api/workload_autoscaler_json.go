@@ -53,6 +53,7 @@ func (s AutoscalingPolicySpec) MarshalJSON() ([]byte, error) {
 
 func (s WorkloadStartupResourceBoost) MarshalJSON() ([]byte, error) {
 	type plain WorkloadStartupResourceBoost
+	s.ResourceMultipliers = nil
 	if s.UpdateResources == nil || len(s.UpdateResources) > 0 {
 		return json.Marshal(plain(s))
 	}
@@ -62,4 +63,11 @@ func (s WorkloadStartupResourceBoost) MarshalJSON() ([]byte, error) {
 		plain
 		UpdateResources []string `json:"updateResources"`
 	}{plain(s), s.UpdateResources})
+}
+
+// Capability reports belong to the Agent. Never echo them on a settings update.
+func (c WAConfiguration) MarshalJSON() ([]byte, error) {
+	type plain WAConfiguration
+	c.SupportsScheduledVPA, c.SupportsHPA = nil, nil
+	return json.Marshal(plain(c))
 }

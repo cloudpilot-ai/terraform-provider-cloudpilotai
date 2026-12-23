@@ -175,9 +175,18 @@ func deleteRecommendationPolicyWithRetry(ctx context.Context, client cloudpilota
 	return err
 }
 
-func ApplyAutoscalingPolicies(ctx context.Context, client cloudpilotaiclient.Interface, clusterID string,
+// PreparedAutoscalingPolicies holds the merged payloads validated before
+// installation or any policy writes. The apply phase still writes RPs first.
+type PreparedAutoscalingPolicies []preparedAutoscalingPolicy
+
+type preparedAutoscalingPolicy struct {
+	*api.AutoscalingPolicyResource
+	DisablingUnchangedSchedule bool
+}
+
+func PrepareAutoscalingPolicies(ctx context.Context, client cloudpilotaiclient.Interface, clusterID string,
 	apList customfield.NestedObjectList[api.AutoscalingPolicyModel],
-) (desiredNames map[string]struct{}, err error) {
+) (PreparedAutoscalingPolicies, error) {
 	if apList.IsNullOrUnknown() {
 		return nil, nil
 	}
@@ -187,9 +196,8 @@ func ApplyAutoscalingPolicies(ctx context.Context, client cloudpilotaiclient.Int
 		return nil, fmt.Errorf("failed to parse autoscaling policy configuration: %v", diags)
 	}
 
-	desiredNames = make(map[string]struct{}, len(apModels))
+	policies := make(PreparedAutoscalingPolicies, 0, len(apModels))
 	for i := range apModels {
-		desiredNames[apModels[i].Name.ValueString()] = struct{}{}
 		var base *api.AutoscalingPolicyResource
 		existing, getErr := client.GetAutoscalingPolicy(clusterID, apModels[i].Name.ValueString())
 		if getErr == nil {
@@ -201,8 +209,20 @@ func ApplyAutoscalingPolicies(ctx context.Context, client cloudpilotaiclient.Int
 		if convErr != nil {
 			return nil, fmt.Errorf("failed to convert autoscaling policy %s: %w", apModels[i].Name.ValueString(), convErr)
 		}
+		// A cluster without schedule support only accepts a retained
+		// schedule when turning off a previously enabled policy.
+		disabling := !ap.Enable && base != nil && base.Enable && ap.Spec.RecommendationSchedule.SameRules(base.Spec.RecommendationSchedule)
+		policies = append(policies, preparedAutoscalingPolicy{ap, disabling})
+	}
+	return policies, nil
+}
+
+func (policies PreparedAutoscalingPolicies) Apply(ctx context.Context, client cloudpilotaiclient.Interface, clusterID string) (map[string]struct{}, error) {
+	desiredNames := make(map[string]struct{}, len(policies))
+	for _, ap := range policies {
+		desiredNames[ap.Name] = struct{}{}
 		tflog.Info(ctx, fmt.Sprintf("applying autoscaling policy: %s", ap.Name))
-		if err := client.ApplyAutoscalingPolicy(clusterID, ap); err != nil {
+		if err := client.ApplyAutoscalingPolicy(clusterID, ap.AutoscalingPolicyResource); err != nil {
 			return nil, fmt.Errorf("failed to apply autoscaling policy %s: %w", ap.Name, err)
 		}
 	}

@@ -19,6 +19,8 @@ type WorkloadAutoscalerModel struct {
 	EnableNodeAgent types.Bool   `tfsdk:"enable_node_agent"`
 
 	EnableNewWorkloadsProactiveUpdate        types.Bool   `tfsdk:"enable_new_workloads_proactive_update"`
+	MaxRecommendationConcurrency             types.Int64  `tfsdk:"max_recommendation_concurrency"`
+	RecommendationFailureGraceHours          types.Int64  `tfsdk:"recommendation_failure_grace_hours"`
 	LimiterQuotaPerWindow                    types.Int64  `tfsdk:"limiter_quota_per_window"`
 	LimiterBurst                             types.Int64  `tfsdk:"limiter_burst"`
 	LimiterWindowSeconds                     types.Int64  `tfsdk:"limiter_window_seconds"`
@@ -43,15 +45,23 @@ func (m WorkloadAutoscalerModel) ToWAConfiguration() *api.WAConfiguration {
 		v := m.EnableNewWorkloadsProactiveUpdate.ValueBool()
 		conf.EnableNewWorkloadsProactiveUpdate = &v
 	}
-	if !m.LimiterQuotaPerWindow.IsNull() && !m.LimiterQuotaPerWindow.IsUnknown() {
+	if isManagedInt64(m.MaxRecommendationConcurrency) {
+		v := int(m.MaxRecommendationConcurrency.ValueInt64())
+		conf.MaxRecommendationConcurrency = &v
+	}
+	if isManagedInt64(m.RecommendationFailureGraceHours) {
+		v := int(m.RecommendationFailureGraceHours.ValueInt64())
+		conf.RecommendationFailureGraceHours = &v
+	}
+	if isManagedInt64(m.LimiterQuotaPerWindow) {
 		v := int(m.LimiterQuotaPerWindow.ValueInt64())
 		conf.LimiterQuotaPerWindow = &v
 	}
-	if !m.LimiterBurst.IsNull() && !m.LimiterBurst.IsUnknown() {
+	if isManagedInt64(m.LimiterBurst) {
 		v := int(m.LimiterBurst.ValueInt64())
 		conf.LimiterBurst = &v
 	}
-	if !m.LimiterWindowSeconds.IsNull() && !m.LimiterWindowSeconds.IsUnknown() {
+	if isManagedInt64(m.LimiterWindowSeconds) {
 		v := int(m.LimiterWindowSeconds.ValueInt64())
 		conf.LimiterWindowSeconds = &v
 	}
@@ -76,6 +86,12 @@ func (m *WorkloadAutoscalerModel) ApplyWAConfiguration(conf *api.WAConfiguration
 	}
 	if conf.EnableNewWorkloadsProactiveUpdate != nil {
 		m.EnableNewWorkloadsProactiveUpdate = types.BoolValue(*conf.EnableNewWorkloadsProactiveUpdate)
+	}
+	if conf.MaxRecommendationConcurrency != nil {
+		m.MaxRecommendationConcurrency = types.Int64Value(int64(*conf.MaxRecommendationConcurrency))
+	}
+	if conf.RecommendationFailureGraceHours != nil {
+		m.RecommendationFailureGraceHours = types.Int64Value(int64(*conf.RecommendationFailureGraceHours))
 	}
 	if conf.LimiterQuotaPerWindow != nil {
 		m.LimiterQuotaPerWindow = types.Int64Value(int64(*conf.LimiterQuotaPerWindow))
